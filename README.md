@@ -97,11 +97,11 @@ PASS  a bracketed sp_executesql is flagged dynamic  <-- pinned defect
 PASS  NOEXEC inside a double-quoted sp_executesql is REFUSED  <-- pinned defect
 ...
 --------------------------------------------------------------------
-322 assertions, 0 failed
+329 assertions, 0 failed
 ```
 
-The count is the same on Windows (Python 3.13.2), Linux (Python 3.12.3) and Linux (Python 3.9.25).
-The output is identical on Windows and Linux once the carriage returns are removed.
+The count is the same on Windows with Python 3.13.2, 3.12, 3.10.20 and 3.9.25. The workflow in
+`.github/workflows/ci.yml` runs the self-test on Windows and Ubuntu for every push.
 No assertion depends on the platform. One assertion writes a file whose name holds an accented letter
 to the temp directory, so it needs a file system that stores such names.
 
@@ -135,11 +135,19 @@ Then deploy. Only `--apply` runs anything.
 python sqldeploy.py deploy.sql --server HOST --database DB --apply
 ```
 
+If `HOST` is an alias, a DNS record or a listener, name the server you expect behind it. The tool
+asks the server for its own name and runs nothing when the answer differs.
+
+```
+python sqldeploy.py deploy.sql --server ALIAS --database DB --expect-server HOST --apply
+```
+
 | Flag | Default | What it does |
 |---|---|---|
 | `path` | none | The `.sql` file. Required. UTF-8, UTF-8 with BOM, or UTF-16 with BOM. |
 | `--server` | none | Host or `host\instance`. Required unless `--split-only`. |
 | `--database` | none | Database to run in. Required unless `--split-only`. |
+| `--expect-server` | none | The name the server must report for itself, `HOST` or `HOST\instance`, in any case. Any other name exits 3 and no batch is sent. Without it the tool prints the name and does not judge it. |
 | `--odbc-driver` | `ODBC Driver 18 for SQL Server` | Name of the installed ODBC driver. `--split-only` accepts it and ignores it. |
 | `--trust-server-certificate` | off | Skip server certificate validation. `--split-only` accepts it and ignores it. |
 | `--allow-dynamic` | off | Accept a batch that runs `EXEC` with a parenthesis or a string, or `sp_executesql`. Without it such a batch is refused before any connection. With it the check line says `(dynamic SQL text not parsed)`. `--split-only` lists such a batch with `[dynamic SQL]` and needs no flag. |
@@ -148,7 +156,8 @@ python sqldeploy.py deploy.sql --server HOST --database DB --apply
 | `--self-test` | off | Run the offline assertions and exit. It ignores a path and the valid flags next to it. An unknown flag, or a flag that lacks its value, is still refused first with exit 64. |
 
 Exit codes: 0 clean, 1 refused (a script problem or a batch that does not parse), 2 `--apply` stopped
-part way, 3 could not connect or could not enter parse-only mode, 64 usage error or unreadable file.
+part way, 3 could not connect, reached a server or database other than the one you named, or could not enter
+parse-only mode, 64 usage error or unreadable file.
 
 The tool's own code reads no environment variable, so none can switch on `--apply`. Other code
 reads some: `argparse` reads `COLUMNS` to wrap `--help`, and `pyodbc` and the ODBC driver read their
@@ -197,6 +206,7 @@ The rules, with the source of each:
 | A batch with `EXEC` followed by a parenthesis or a string, or with `sp_executesql`, is refused unless `--allow-dynamic` is given. A refused `SET` option or `PARSEONLY` inside such a batch's strings is refused too. | The PARSEONLY page says SQL Server "only parses the statement". The EXECUTE page documents `EXEC ( { @string_variable | [ N ]'tsql_string' } )` as a statement that runs a character string. Neither page says the string is parsed under PARSEONLY, so the tool does not assume it. |
 | A script that holds `BEGIN TRANSACTION` is accepted. A failure message then carries a note. | The BEGIN TRANSACTION page: an explicit transaction ends only with `COMMIT` or `ROLLBACK`. Under `autocommit` a batch inside one is not committed on its own, so the "already committed" count may be too high. The note names the batches. |
 | After the last batch, `--apply` runs `SELECT @@TRANCOUNT`. A value above 0 prints `DEPLOY INCOMPLETE` and exits 2, not `DEPLOY OK`. | The @@TRANCOUNT page: `BEGIN TRANSACTION` increments it, and `COMMIT TRANSACTION` or `ROLLBACK TRANSACTION` bring it down. A script that opens a transaction and never commits has run every batch and kept nothing the transaction covers, so the tool does not say OK. The tool does not confirm what the server does when the connection then closes. |
+| The tool asks for the server and database name before the check, and again on the connection that runs the batches. A database other than `--database`, or a server other than `--expect-server`, exits 3. | An alias can point at another machine, and the connection then succeeds. The SERVERPROPERTY page: `ServerName` gives "the Windows server and instance name that together make up the unique server instance." |
 | A `--` comment ends at a carriage return, a line feed, or both. A lone CR ends it. | The comment page: "Comments inserted with -- are terminated by a new line, which is specified with a carriage return character (U+000A), line feed character (U+000D), or a combination of the two." The page swaps the two code points (U+000A is the line feed), so the tool follows the words. |
 | `[ ... ]` and `" ... "` open a name that can hold `--`, `/*`, `'` and a `GO`-looking line. A `]]` inside brackets and a `""` inside double quotes are escapes. A left bracket needs no escape. | The identifiers page: "If the identifier itself contains a right bracket ( ] ), escape it by doubling it ( ]] ). A left bracket ( [ ) doesn't require escaping." and "If the identifier itself contains a double quotation mark, escape it by doubling it ( "" )." |
 | A stacked statement after a bracketed name or after a lone-CR comment is scanned like any other code: `SET NOEXEC ON` is refused and `BEGIN TRAN` is seen. A comma list such as `SET NOCOUNT, NOEXEC ON` is scanned too. | The SET statements page says one `SET` can name several options, so a refused option can follow a comma. |
@@ -220,6 +230,7 @@ Pages cited:
 - <https://learn.microsoft.com/en-us/sql/t-sql/statements/set-fmtonly-transact-sql>
 - <https://learn.microsoft.com/en-us/sql/t-sql/statements/set-implicit-transactions-transact-sql>
 - <https://learn.microsoft.com/en-us/sql/t-sql/language-elements/begin-transaction-transact-sql>
+- <https://learn.microsoft.com/en-us/sql/t-sql/functions/serverproperty-transact-sql>
 - <https://learn.microsoft.com/en-us/sql/t-sql/functions/trancount-transact-sql> (`BEGIN TRANSACTION` increments `@@TRANCOUNT`; `COMMIT TRANSACTION` decrements it; `ROLLBACK TRANSACTION` sets it to 0.)
 - <https://learn.microsoft.com/en-us/sql/t-sql/language-elements/comment-transact-sql> (`--` comments end at a carriage return, a line feed, or both.)
 - <https://learn.microsoft.com/en-us/sql/relational-databases/databases/database-identifiers> (`]]` and `""` escapes; double-quote delimiters need `QUOTED_IDENTIFIER ON`.)
@@ -400,7 +411,7 @@ reproduce the run from this repo alone.
 That run was made before the lexer work (lone CR, bracketed and double-quoted names), before the
 open-transaction check and before the dynamic-SQL rule, so it does not cover them. For those I made
 twelve single edits by hand to a copy and ran the self-test after each. It reported 322 assertions each
-time. The edit is the change named, and the count is how many assertions failed:
+time, the total before the server check was added. The edit is the change named, and the count is how many assertions failed:
 
 | Edit | Failed |
 |---|---|
@@ -420,7 +431,7 @@ time. The edit is the change named, and the count is how many assertions failed:
 The harness for these twelve is not shipped either. Each row is one text replacement, so you can apply
 it by hand and run `--self-test`.
 
-Coverage: `coverage run --branch sqldeploy.py --self-test` reports 100 percent (1150 statements, 290
+Coverage: `coverage run --branch sqldeploy.py --self-test` reports 100 percent (1195 statements, 300
 branches). One line carries a pragma: `if __name__ == "__main__":  # pragma: no branch`. The false side
 of that test runs only on import, and the self-test runs the file as a script.
 
@@ -526,6 +537,9 @@ Linters: `pyflakes` reports nothing. `python -W error` compiles the file without
   may treat them differently. I did not test that. If one does, a `SET NOEXEC ON` after such a character
   is hidden from the scan.
 - **A line feed followed by a carriage return counts as two line breaks in reported line numbers.** A file that uses that rare ending reports line numbers one too high on each such line.
+- **The server and database check ran only against a fake cursor.** I had no SQL Server to confirm what
+  `SERVERPROPERTY('ServerName')` returns through an alias, a listener or a failover cluster. Run the
+  check mode first and read the `connected to server` line.
 - **A `USE` statement in the script can send later batches to a database other than `--database`.** The tool does not check or warn.
 - **A lone CR counts as a line break in reported line numbers.** In a file that uses CR alone, each CR
   adds one to the line number. SSMS may count lines differently for such a file.

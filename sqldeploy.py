@@ -497,6 +497,32 @@ def parse_check(cur, err, batches):
     return results
 
 
+class WrongTarget(Exception):
+    """The connection is not to the server or database the caller named."""
+
+
+# SERVERPROPERTY returns sql_variant, which not every ODBC client can read.
+TARGET_SQL = ("SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(256)), "
+              "DB_NAME()")
+
+
+def confirm_target(cur, expect_server, database):
+    """Ask the server who it is. Raises WrongTarget, or returns one line of text.
+
+    An alias, a DNS record or a listener can point --server at another machine,
+    and the connection then succeeds.
+    """
+    cur.execute(TARGET_SQL)
+    server_now, database_now = cur.fetchone()
+    for flag, want, got in (("--expect-server", expect_server, server_now),
+                            ("--database", database, database_now)):
+        if want and want.lower() != str(got).lower():
+            raise WrongTarget("the connection reached %s, but %s is %s"
+                              % (ascii_safe(str(got)), flag, ascii_safe(want)))
+    return "connected to server %s, database %s" % (
+        ascii_safe(str(server_now)), ascii_safe(str(database_now)))
+
+
 def run_batches(cur, err, batches):
     """Execute for real. Stops at the first failure.
 
@@ -576,6 +602,9 @@ def _parser():
     ap.add_argument("path", nargs="?", help="the .sql file")
     ap.add_argument("--server", help="SQL Server host or host\\instance")
     ap.add_argument("--database", help="database to run in")
+    ap.add_argument("--expect-server", dest="expect_server",
+                    help="the name the server must report for itself, such as "
+                         "HOST or HOST\\instance; any other name is refused")
     ap.add_argument("--odbc-driver", dest="odbc_driver",
                     default=DEFAULT_ODBC_DRIVER,
                     help="ODBC driver name (default %s)" % DEFAULT_ODBC_DRIVER)
@@ -605,9 +634,9 @@ def _validate(args):
         if args.apply:
             raise UsageError("--split-only never connects, so it cannot "
                              "be combined with --apply")
-        if args.server or args.database:
-            raise UsageError("--split-only never connects; drop --server "
-                             "and --database")
+        if args.server or args.database or args.expect_server:
+            raise UsageError("--split-only never connects; drop --server, "
+                             "--database and --expect-server")
         return
     if not (args.server and args.database):
         raise UsageError("--server and --database are required unless "
@@ -680,12 +709,15 @@ def main(argv=None, connect=None):
         return EXIT_REFUSED
 
     connect = connect or _connect_pyodbc
-    results, problem, _ = _with_connection(
+    value, problem, _ = _with_connection(
         connect, args.conn_string,
-        lambda cur, err: parse_check(cur, err, batches))
+        lambda cur, err: (confirm_target(cur, args.expect_server, args.database),
+                          parse_check(cur, err, batches)))
     if problem:
         return _fail(EXIT_CONNECT, "no batch was run: %s" % problem)
 
+    target, results = value
+    print(target)
     print("\n".join(format_check(results)))
     bad = len([r for r in results if r[1] == "error"])
     if bad:
@@ -757,9 +789,17 @@ def _tran_note(batches, upto):
 
 
 def _apply(args, connect, batches):
-    value, problem, opened = _with_connection(
-        connect, args.conn_string,
-        lambda cur, err: run_and_count(cur, err, batches))
+    def work(cur, err):
+        # Again, because this is a new connection and an alias can move.
+        try:
+            confirm_target(cur, args.expect_server, args.database)
+        except WrongTarget as exc:
+            return exc
+        return run_and_count(cur, err, batches)
+
+    value, problem, opened = _with_connection(connect, args.conn_string, work)
+    if isinstance(value, WrongTarget):
+        problem, opened = _problem_text(value), False
     if problem and not opened:
         return _fail(EXIT_CONNECT, "no batch was run: %s" % problem)
     if problem:
@@ -810,10 +850,16 @@ class _FakeCursor(object):
     in parentheses, as Msg 2627 does. NEXTFAIL raises from nextset. LONGERR raises a 500 character
     message. LITERALERR raises a message that repeats a string literal. CTRLC
     raises KeyboardInterrupt when the batch really runs.
+
+    targets is a list of (server, database) answers, one per connection. The
+    last one repeats.
     """
 
-    def __init__(self, log, fail_on=False, fail_off=False, fail_count=False):
+    def __init__(self, log, fail_on=False, fail_off=False, fail_count=False,
+                 targets=None):
         self.log = log
+        self.targets = targets
+        self.row = None
         self.fail_count = fail_count
         self.trancount = 0
         self.parseonly = False
@@ -831,6 +877,10 @@ class _FakeCursor(object):
         elif sql == "SELECT @@TRANCOUNT":
             if self.fail_count:
                 raise _FakeError("count failed")
+            self.row = (self.trancount,)
+        elif sql == TARGET_SQL:
+            self.row = (self.targets.pop(0) if len(self.targets) > 1
+                        else self.targets[0])
         elif sql == "SET PARSEONLY OFF":
             if self.fail_off:
                 raise _FakeError("connection lost")
@@ -870,7 +920,7 @@ class _FakeCursor(object):
             self.next_sql = sql
 
     def fetchone(self):
-        return (self.trancount,)
+        return self.row
 
     def nextset(self):
         if self.pending:
@@ -902,6 +952,9 @@ def _fake_connect(log, conns, fail_connect=False, **kw):
         conns.append(conn_string)
         if fail_connect:
             raise _FakeError("server not found")
+        if "targets" not in kw:     # a plain fake is the server it was asked for
+            kw["targets"] = [re.search("SERVER=([^;]*);DATABASE=([^;]*)",
+                                       conn_string).groups()]
         conn = _FakeConn(log, **kw)
         conns.append(conn)
         return conn, _FakeError
@@ -1588,6 +1641,43 @@ def self_test():
         code, out, err = run([good, "--split-only", "--server", "h"])
         check(code == EXIT_USAGE and "--server" in err and "cannot read" not in err,
               "--split-only with --server is a usage error")
+        code, out, err = run([good, "--split-only", "--expect-server", "h"])
+        check(code == EXIT_USAGE and "--expect-server" in err,
+              "--split-only with --expect-server is a usage error")
+
+        # ---- which server answered
+        def reach(targets, *flags):
+            log = []
+            code, out, err = run([good, "--server", "alias1", "--database", "appdb"]
+                                 + list(flags), _fake_connect(log, [], targets=targets))
+            return code, out, err, log
+
+        code, out, err, log = reach([("SRV-B", "appdb")], "--expect-server", "srv-a",
+                                    "--apply")
+        check(code == EXIT_CONNECT and "reached SRV-B" in err and not log,
+              "--apply through an alias that reaches another server sends no batch  "
+              "<-- pinned defect")
+        code, out, err, log = reach([("SRV-A", "appdb"), ("SRV-B", "appdb")],
+                                    "--expect-server", "srv-a", "--apply")
+        check(code == EXIT_CONNECT and "no batch was run" in err
+              and kinds(log, "parse") and not kinds(log, "exec"),
+              "an alias that moves between the check and the run stops the run  "
+              "<-- pinned defect")
+        code, out, err, log = reach([("SRV-A", "master")], "--apply")
+        check(code == EXIT_CONNECT and "reached master" in err and not log,
+              "a connection that landed in another database is refused, with no flag")
+        code, out, err, log = reach([(None, "appdb")], "--expect-server", "srv-a")
+        check(code == EXIT_CONNECT and not log,
+              "a server that gives no name does not match --expect-server")
+        code, out, err, log = reach([("SRV-A", "AppDb")], "--expect-server", "srv-a",
+                                    "--apply")
+        check(code == EXIT_OK and kinds(log, "exec")
+              and "connected to server SRV-A, database AppDb" in out,
+              "the expected server in another case is accepted and named in the output")
+        code, out, err, log = reach([("SRV-B", "appdb")])
+        check(code == EXIT_OK and "connected to server SRV-B" in out,
+              "without --expect-server the check still names the server it reached")
+
         code, out, err = run([good, "--server", "h;x", "--database", "d"])
         check(code == EXIT_USAGE and "semicolon" in err and "cannot read" not in err,
               "a bad connection value is a usage error")
@@ -1788,10 +1878,10 @@ def self_test():
                 self.calls += 1
                 if self.calls == 2:
                     raise _FakeError("server went away")
-                return _FakeConn([]), _FakeError
+                return _FakeConn([], targets=[("HOST", "db1")]), _FakeError
 
         code, out, err = run([good] + server + ["--apply"], _DeadOnApply())
-        check(code == EXIT_CONNECT and "no batch was run" in err,
+        check(code == EXIT_CONNECT and "no batch was run: server went away" in err,
               "a connection lost between the check and the run exits 3")
 
         # the real default connector, with a fake pyodbc module
