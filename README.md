@@ -27,6 +27,8 @@ trusts neither.
   or `"sp_executesql"`, is an error unless you pass
   `--allow-dynamic`. `SET PARSEONLY` does not read the text inside, so a typo there would pass the
   check and fail during `--apply`. With the flag, the verdict line says the text was not parsed.
+- With `--last-deployed OLD.sql`, a procedure, view, function or trigger that someone changed on the
+  server is not overwritten. See [A change made on the server](#a-change-made-on-the-server).
 - The text of a string literal, and a hex literal of four bytes or more such as a `HASHED` password
   value, is masked in every batch summary and in the server's error text for that batch, so a password
   in your script does not reach a log. This is a best effort, not a guarantee: Limits lists what is not
@@ -96,11 +98,13 @@ PASS  SET NOEXEC inside an EXEC string is REFUSED, even with --split-only  <-- p
 PASS  a bracketed sp_executesql is flagged dynamic  <-- pinned defect
 PASS  NOEXEC inside a double-quoted sp_executesql is REFUSED  <-- pinned defect
 ...
+PASS  --apply over a procedure changed on the server runs NOTHING  <-- pinned defect
+...
 --------------------------------------------------------------------
-329 assertions, 0 failed
+354 assertions, 0 failed
 ```
 
-The count is the same on Windows with Python 3.13.2, 3.12, 3.10.20 and 3.9.25. The workflow in
+The count is the same on Windows with Python 3.13, 3.11, 3.10 and 3.9. The workflow in
 `.github/workflows/ci.yml` runs the self-test on Windows and Ubuntu for every push.
 No assertion depends on the platform. One assertion writes a file whose name holds an accented letter
 to the temp directory, so it needs a file system that stores such names.
@@ -151,11 +155,12 @@ python sqldeploy.py deploy.sql --server ALIAS --database DB --expect-server HOST
 | `--odbc-driver` | `ODBC Driver 18 for SQL Server` | Name of the installed ODBC driver. `--split-only` accepts it and ignores it. |
 | `--trust-server-certificate` | off | Skip server certificate validation. `--split-only` accepts it and ignores it. |
 | `--allow-dynamic` | off | Accept a batch that runs `EXEC` with a parenthesis or a string, or `sp_executesql`. Without it such a batch is refused before any connection. With it the check line says `(dynamic SQL text not parsed)`. `--split-only` lists such a batch with `[dynamic SQL]` and needs no flag. |
-| `--split-only` | off | List the batches and exit. Cannot combine with `--apply`, `--server` or `--database`. |
+| `--last-deployed` | none | The script as it was last deployed. Refuse when a module on the server holds neither the old text nor the new one. |
+| `--split-only` | off | List the batches and exit. Cannot combine with `--apply`, `--server`, `--database` or `--last-deployed`. |
 | `--apply` | off | Parse every batch, then run them. Without it nothing is written. |
 | `--self-test` | off | Run the offline assertions and exit. It ignores a path and the valid flags next to it. An unknown flag, or a flag that lacks its value, is still refused first with exit 64. |
 
-Exit codes: 0 clean, 1 refused (a script problem or a batch that does not parse), 2 `--apply` stopped
+Exit codes: 0 clean, 1 refused (a script problem, a batch that does not parse, or an object changed on the server), 2 `--apply` stopped
 part way, 3 could not connect, reached a server or database other than the one you named, or could not enter
 parse-only mode, 64 usage error or unreadable file.
 
@@ -166,6 +171,47 @@ option and never reads or stores a password. It prints no string literal from yo
 summary or a batch error. This is a best effort, not a guarantee: Limits lists what it does not
 catch. A literal is shown as `'***'`, and so is quoted text in a server error. A bad
 flag is named in the error, but its value is not echoed, because it could be a password.
+
+## A change made on the server
+
+Someone fixes a procedure directly on the server at night. The script in source control does not
+have the fix. The next deploy runs `CREATE OR ALTER PROCEDURE`, reports success, and the fix is gone.
+
+Give the tool the script as it was last deployed, for example from the last release tag:
+
+```
+git show v1.4:deploy.sql > old.sql
+python sqldeploy.py deploy.sql --server HOST --database DB --last-deployed old.sql --apply
+```
+
+For each batch that creates or alters a procedure, view, function or trigger, the tool reads the
+text on the server with `OBJECT_DEFINITION`. It goes on when the object does not exist, or when the
+text is the old text or the new text. Anything else is refused, with exit 1, before any batch runs:
+
+```
+  batch 1 (lines 1-3): CHANGED ON THE SERVER: [dbo].[p]: its text on the server is not the last deployed text
+
+1 object(s) would lose what is on the server. No batch was run. Copy each change into the script, or deploy without --last-deployed to overwrite it.
+```
+
+The preview does the same check. `--apply` does it again on the connection that runs the batches.
+
+- SQL Server stores `ALTER` and `CREATE OR ALTER` as `CREATE`, so the verb is not compared. The way the
+  name is quoted, its letter case, line endings and spaces at the end of a line are not compared either. A
+  changed comment counts as a change.
+- An object that is on the server and not in the old script is refused. So is one whose text the
+  server does not show, because it is encrypted or because the login may not see it.
+- A trigger on a database or a server, and a header with a comment inside it, cannot be looked up. The
+  tool refuses such a script when `--last-deployed` is given.
+- Tables, permissions, synonyms and jobs are not compared. Neither is a module that is created inside an
+  `EXEC` string, or one that the script only drops.
+- Write the schema in both scripts. `p` and `dbo.p` count as two names, so the tool refuses the deploy
+  when only one of the scripts has the schema.
+
+This was run on SQL Server 2022 in a container, with `pyodbc` 5 and ODBC Driver 17: a first deploy, a
+changed procedure that was refused and kept, the same deploy after the change was undone, a second
+run of the same script, and an encrypted procedure. That run used a SQL login through a test
+connection, not Windows authentication.
 
 ## How the split works
 
@@ -431,7 +477,7 @@ time, the total before the server check was added. The edit is the change named,
 The harness for these twelve is not shipped either. Each row is one text replacement, so you can apply
 it by hand and run `--self-test`.
 
-Coverage: `coverage run --branch sqldeploy.py --self-test` reports 100 percent (1195 statements, 300
+Coverage: `coverage run --branch sqldeploy.py --self-test` reports 100 percent (1349 statements, 342
 branches). One line carries a pragma: `if __name__ == "__main__":  # pragma: no branch`. The false side
 of that test runs only on import, and the self-test runs the file as a script.
 
@@ -439,13 +485,11 @@ Linters: `pyflakes` reports nothing. `python -W error` compiles the file without
 
 ## Limits
 
-- **No real SQL Server was available.** The preview and `--apply` ran against a fake cursor, not against
-  an instance. What the real server does under `SET PARSEONLY ON` rests on the PARSEONLY page. The
+- **Only one short set of scripts ran on a real SQL Server.** Those are the runs in
+  [A change made on the server](#a-change-made-on-the-server). Every other claim about the preview and
+  `--apply` rests on a fake cursor. What the real server does under `SET PARSEONLY ON` rests on the PARSEONLY page. The
   story at the top, a typo in batch 9, rests on that page and the fake cursor. It is not a recorded
   server run.
-- **The network path was exercised only as far as a failed connection.** SQL Server speaks TCP, not
-  HTTP, so a `http.server` stub does not apply. A local accept-and-close socket made the real driver
-  fail in its handshake. No stub spoke the SQL Server protocol, so the success path never met a socket.
 - **A clean preview means the Transact-SQL syntax is valid.** PARSEONLY does not compile. This tool does
   not promise that an unknown table or a permission problem shows up before `--apply`. The PARSEONLY
   page does not mention dynamic SQL, and I did not test it. Assume text inside `EXEC` or
@@ -645,8 +689,8 @@ Linters: `pyflakes` reports nothing. `python -W error` compiles the file without
   the ON or OFF word, so `SET NOEXEC OFF` and `SET IMPLICIT_TRANSACTIONS OFF` exit 1 with the same wording.
 - **A GO after a lone carriage return is split as a `GO` line.** The comment page documents a lone CR only
   for `--` comments. I did not check that sqlcmd or SSMS ends a line at a lone CR for `GO`.
-- **The success path of the ODBC connection never met a real server.** Connect, `SET PARSEONLY`, the
-  batches and `nextset()` ran only against a fake cursor. The two real-driver runs (a refused port and an
+- **The tool's own connection string never reached a real server.** The runs on SQL Server 2022 passed a
+  connection in. The two real-driver runs (a refused port and an
   accept-and-close socket) need a scratch venv with `pyodbc` and an ODBC driver. They are not in this repo.
 - **A connection failure prints the driver message as it came.** The text can be long and can name the
   server and the driver. A Windows-authentication connection string holds no password.

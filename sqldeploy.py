@@ -22,6 +22,10 @@ PARSEONLY, NOEXEC, FMTONLY, SHOWPLAN_* or IMPLICIT_TRANSACTIONS itself.
     python sqldeploy.py deploy.sql --server HOST --database DB
     python sqldeploy.py deploy.sql --server HOST --database DB --apply
 
+--last-deployed OLD.sql names the script as it was last deployed. A procedure,
+view, function or trigger whose text on the server is neither the old text nor
+the new one was changed there, and the deploy is refused before any batch runs.
+
 Windows authentication only (Trusted_Connection=yes). No password is read,
 stored or printed, and string literals in the script are masked in summaries.
 The driver is pyodbc, imported only when a connection is
@@ -100,6 +104,20 @@ _DIRECTIVE_RE = re.compile(r"^\s*:[A-Za-z]", re.MULTILINE)
 # exists for strings in INSERT statements "that have the same format as regular
 # variables", so sqlcmd expands them inside strings too.
 _VARIABLE_RE = re.compile(r"\$\([A-Za-z_][A-Za-z0-9_]*\)")
+# The header of a module batch, after white space and comments. A name part is
+# [x], "x" or bare. CREATE has to be the first statement of its batch, so a
+# batch defines one module at most.
+_NAME_PART = r'(?:\[(?:[^\]]|\]\])+\]|"(?:[^"]|"")+"|[\w@#$]+)'
+_MODULE_RE = re.compile(
+    r"((?:\s|--[^\r\n]*|/\*(?:(?!/\*|\*/).)*\*/)*)"
+    r"(?:CREATE\s+OR\s+ALTER|CREATE|ALTER)\s+"
+    r"(PROC(?:EDURE)?|VIEW|FUNCTION|TRIGGER)\s*"
+    r"((?:%s\s*\.\s*)*%s)" % (_NAME_PART, _NAME_PART),
+    re.IGNORECASE | re.DOTALL)
+_MODULE_CODE_RE = re.compile(
+    r"\s*(?:CREATE\s+OR\s+ALTER|CREATE|ALTER)\s+"
+    r"(?:PROC(?:EDURE)?|VIEW|FUNCTION|TRIGGER)\b", re.IGNORECASE)
+_DDL_TRIGGER_RE = re.compile(r"\s*ON\s+(?:DATABASE|ALL\s+SERVER)\b", re.IGNORECASE)
 _UNSAFE_CHARS_RE = re.compile(r"[^\x20-\x7e]")
 _BAD_CONN_VALUE_RE = re.compile(r"[;{}\x00-\x1f]")
 
@@ -418,6 +436,59 @@ def split_script(text):
     return batches, problems
 
 
+def _strip_comments(text):
+    depth, quote, out = 0, None, []
+    for line in _LINE_RE.findall(text):
+        visible, depth, quote = _scan_line(line.rstrip("\r\n"), depth, quote)
+        out.append(visible)
+    return "\n".join(out)
+
+
+def module_of(text):
+    """(name, comparable text) of the module a batch defines, or None.
+
+    name is delimited, such as [dbo].[p]. SQL Server stores ALTER and CREATE OR
+    ALTER as CREATE and keeps the rest, so the header is rewritten to one form.
+    Line endings and white space at the end of a line are not compared. Raises
+    ValueError when the batch defines a module that cannot be looked up.
+    """
+    if not _MODULE_CODE_RE.match(_strip_comments(text)):
+        return None
+    head = _MODULE_RE.match(text)
+    if not head:
+        raise ValueError("its header cannot be read (a comment inside the "
+                         "header, or nested comments before it)")
+    before, kind, name = head.groups()
+    rest = text[head.end():]
+    if kind.upper() == "TRIGGER" and _DDL_TRIGGER_RE.match(rest):
+        raise ValueError("a trigger on a database or a server cannot be "
+                         "looked up by name")
+    parts = []
+    for part in re.findall(_NAME_PART, name):
+        if part[0] == "[":
+            part = part[1:-1].replace("]]", "]")
+        elif part[0] == '"':
+            part = part[1:-1].replace('""', '"')
+        parts.append("[%s]" % part.replace("]", "]]"))
+    name = ".".join(parts)
+    body = "%sCREATE %s %s%s" % (before, kind.upper()[:4], name.lower(), rest)
+    return name, "\n".join(
+        line.rstrip() for line in body.strip().splitlines())
+
+
+def modules_in(batches):
+    """[(batch, name, text)]. Raises ValueError and names the batch."""
+    found = []
+    for b in batches:
+        try:
+            module = module_of(b.text)
+        except ValueError as exc:
+            raise ValueError("%s: %s" % (batch_label(b), exc))
+        if module:
+            found.append((b,) + module)
+    return found
+
+
 def build_conn_string(server, database, driver, trust_server_certificate):
     """ODBC connection string, Windows authentication, encrypted.
 
@@ -523,6 +594,48 @@ def confirm_target(cur, expect_server, database):
         ascii_safe(str(server_now)), ascii_safe(str(database_now)))
 
 
+MODULE_SQL = ("SELECT OBJECT_ID(o.n), OBJECT_DEFINITION(OBJECT_ID(o.n)) "
+              "FROM (SELECT CAST(? AS nvarchar(600)) AS n) AS o")
+
+
+def server_changes(cur, modules, deployed):
+    """[(batch, name, reason)] for each module this script would overwrite blind.
+
+    deployed is {lower-case name: [text, ...]} from the last deployed script.
+    """
+    found = []
+    for b, name, text in modules:
+        cur.execute(MODULE_SQL, name)
+        object_id, definition = cur.fetchone()
+        if object_id is None:
+            continue
+        if definition is None:
+            found.append((b, name, "the server does not show its text (it is "
+                                   "encrypted, or this login may not see it)"))
+            continue
+        try:
+            module = module_of(definition)
+        except ValueError:
+            module = None
+        old = deployed.get(name.lower())
+        if module and (module[1] == text or module[1] in (old or ())):
+            continue
+        found.append((b, name, "it is on the server but not in the last "
+                               "deployed script" if old is None else
+                               "its text on the server is not the last "
+                               "deployed text"))
+    return found
+
+
+def format_changes(changes):
+    rows = ["  %s: CHANGED ON THE SERVER: %s: %s" % (
+        batch_label(b), ascii_safe(name), reason) for b, name, reason in changes]
+    rows.append("\n%d object(s) would lose what is on the server. No batch was "
+                "run. Copy each change into the script, or deploy without "
+                "--last-deployed to overwrite it." % len(changes))
+    return "\n".join(rows)
+
+
 def run_batches(cur, err, batches):
     """Execute for real. Stops at the first failure.
 
@@ -616,6 +729,10 @@ def _parser():
                     help="accept batches that run EXEC('...') or "
                          "sp_executesql text, which the parse check cannot "
                          "read (default off)")
+    ap.add_argument("--last-deployed", dest="last_deployed", metavar="OLD.sql",
+                    help="the script as it was last deployed; refuse when a "
+                         "procedure, view, function or trigger on the server "
+                         "is neither the old text nor the new one")
     ap.add_argument("--split-only", action="store_true", dest="split_only",
                     help="list the batches and exit; never connects")
     ap.add_argument("--apply", action="store_true",
@@ -634,9 +751,10 @@ def _validate(args):
         if args.apply:
             raise UsageError("--split-only never connects, so it cannot "
                              "be combined with --apply")
-        if args.server or args.database or args.expect_server:
+        if (args.server or args.database or args.expect_server
+                or args.last_deployed is not None):
             raise UsageError("--split-only never connects; drop --server, "
-                             "--database and --expect-server")
+                             "--database, --expect-server and --last-deployed")
         return
     if not (args.server and args.database):
         raise UsageError("--server and --database are required unless "
@@ -647,6 +765,33 @@ def _validate(args):
             args.trust_server_certificate)
     except ValueError as exc:
         raise UsageError(str(exc))
+
+
+def _read_script(path):
+    """The text of a script file. Raises UsageError, which names the file."""
+    try:
+        with open(path, "rb") as handle:
+            return decode_sql(handle.read())
+    except (OSError, ValueError) as exc:
+        hint = ("; save the file as UTF-8 and run again"
+                if isinstance(exc, UnicodeDecodeError) else "")
+        raise UsageError("cannot read %s: %s%s" % (
+            ascii_safe(path), one_line(exc, DETAIL_WIDTH), hint))
+
+
+def _read_deployed(path):
+    """{lower-case name: [text, ...]} of the modules in the last deployed script."""
+    batches, problems = split_script(_read_script(path))
+    if problems:
+        raise UsageError("cannot split %s: line %d: %s"
+                         % ((ascii_safe(path),) + problems[0]))
+    deployed = {}
+    try:
+        for _, name, text in modules_in(batches):
+            deployed.setdefault(name.lower(), []).append(text)
+    except ValueError as exc:
+        raise UsageError("cannot use %s: %s" % (ascii_safe(path), exc))
+    return deployed
 
 
 def _fail(code, message):
@@ -670,13 +815,11 @@ def main(argv=None, connect=None):
         return self_test()
 
     try:
-        with open(args.path, "rb") as handle:
-            text = decode_sql(handle.read())
-    except (OSError, ValueError) as exc:
-        hint = ("; save the file as UTF-8 and run again"
-                if isinstance(exc, UnicodeDecodeError) else "")
-        return _fail(EXIT_USAGE, "cannot read %s: %s%s" % (
-            ascii_safe(args.path), one_line(exc, DETAIL_WIDTH), hint))
+        text = _read_script(args.path)
+        deployed = (None if args.last_deployed is None
+                    else _read_deployed(args.last_deployed))
+    except UsageError as exc:
+        return _fail(EXIT_USAGE, exc)
 
     batches, problems = split_script(text)
     runnable = [b for b in batches if not b.empty]
@@ -708,26 +851,40 @@ def main(argv=None, connect=None):
               "--allow-dynamic if you accept that risk.")
         return EXIT_REFUSED
 
+    try:
+        modules = [] if deployed is None else modules_in(runnable)
+    except ValueError as exc:
+        print("  REFUSED: --last-deployed cannot check %s" % exc)
+        print("\nnothing was sent to any server.")
+        return EXIT_REFUSED
+
     connect = connect or _connect_pyodbc
     value, problem, _ = _with_connection(
         connect, args.conn_string,
         lambda cur, err: (confirm_target(cur, args.expect_server, args.database),
-                          parse_check(cur, err, batches)))
+                          parse_check(cur, err, batches),
+                          server_changes(cur, modules, deployed)))
     if problem:
         return _fail(EXIT_CONNECT, "no batch was run: %s" % problem)
 
-    target, results = value
+    target, results, changes = value
     print(target)
     print("\n".join(format_check(results)))
     bad = len([r for r in results if r[1] == "error"])
     if bad:
         print("\n%d batch(es) failed to parse. Nothing was written." % bad)
         return EXIT_REFUSED
+    if changes:
+        print(format_changes(changes))
+        return EXIT_REFUSED
+    if deployed is not None:
+        print("  %d object(s) checked: none was changed on the server"
+              % len(modules))
     if not args.apply:
         print("\nCHECK MODE - nothing was written. Re-run with --apply to "
               "deploy.")
         return EXIT_OK
-    return _apply(args, connect, batches)
+    return _apply(args, connect, batches, modules, deployed)
 
 
 _CAUGHT = (Exception, KeyboardInterrupt)
@@ -788,18 +945,25 @@ def _tran_note(batches, upto):
             "ends the session. Check the server." % ", ".join(found))
 
 
-def _apply(args, connect, batches):
+def _apply(args, connect, batches, modules, deployed):
     def work(cur, err):
         # Again, because this is a new connection and an alias can move.
         try:
             confirm_target(cur, args.expect_server, args.database)
         except WrongTarget as exc:
             return exc
+        # Again, because someone can change a module after the first look.
+        changes = server_changes(cur, modules, deployed)
+        if changes:
+            return format_changes(changes)
         return run_and_count(cur, err, batches)
 
     value, problem, opened = _with_connection(connect, args.conn_string, work)
     if isinstance(value, WrongTarget):
         problem, opened = _problem_text(value), False
+    if isinstance(value, str):
+        print(value)
+        return EXIT_REFUSED
     if problem and not opened:
         return _fail(EXIT_CONNECT, "no batch was run: %s" % problem)
     if problem:
@@ -852,13 +1016,16 @@ class _FakeCursor(object):
     raises KeyboardInterrupt when the batch really runs.
 
     targets is a list of (server, database) answers, one per connection. The
-    last one repeats.
+    last one repeats. modules is a list of {delimited name: server text}
+    answers in the same way; None as a text is a hidden one.
     """
 
     def __init__(self, log, fail_on=False, fail_off=False, fail_count=False,
-                 targets=None):
+                 targets=None, modules=None):
         self.log = log
         self.targets = targets
+        self.modules = modules.pop(0) if modules and len(modules) > 1 else (
+            modules or [{}])[0]
         self.row = None
         self.fail_count = fail_count
         self.trancount = 0
@@ -868,8 +1035,12 @@ class _FakeCursor(object):
         self.pending = 0
         self.runs = 0
 
-    def execute(self, sql):
-        if sql == "SET PARSEONLY ON":
+    def execute(self, sql, *params):
+        if sql == MODULE_SQL:
+            name = params[0]
+            self.row = (7 if name in self.modules else None,
+                        self.modules.get(name))
+        elif sql == "SET PARSEONLY ON":
             if self.fail_on:
                 raise _FakeError("permission denied")
             self.parseonly = True
@@ -1911,6 +2082,103 @@ def self_test():
             sys.modules.update({"pyodbc": saved} if saved else {})
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- a module changed on the server
+    old_p = "CREATE PROCEDURE dbo.p AS\r\nSELECT 1\r\n"
+    new_p = "CREATE OR ALTER PROCEDURE dbo.p AS\nSELECT 2\n"
+    key = "[dbo].[p]"
+    tmp3 = tempfile.mkdtemp(prefix="sqldeploy-test-")
+    try:
+        def put(name, body):
+            path = os.path.join(tmp3, name)
+            with open(path, "wb") as handle:
+                handle.write(body.encode("utf-8"))
+            return path
+
+        old_path = put("old.sql", "SELECT 0\nGO\n" + old_p + "GO\n")
+        new_path = put("new.sql", "SELECT 0\nGO\n" + new_p + "GO\n")
+
+        def deploy(modules, *extra, **kw):
+            log = []
+            code, out, err = run(
+                [kw.get("path", new_path), "--server", "h", "--database", "d"]
+                + (["--last-deployed", kw.get("old", old_path)]
+                   if kw.get("check", True) else []) + list(extra),
+                _fake_connect(log, [], modules=modules))
+            return code, out, err, len(kinds(log, "exec"))
+
+        fixed = {key: "CREATE PROCEDURE dbo.p AS\r\nSELECT 1 -- hotfix\r\n"}
+        code, out, err, ran = deploy([fixed], "--apply")
+        check(code == EXIT_REFUSED and ran == 0
+              and "CHANGED ON THE SERVER: [dbo].[p]: its text on the server is "
+                  "not the last deployed text" in out,
+              "--apply over a procedure changed on the server runs NOTHING  <-- pinned defect")
+        check(deploy([fixed])[0] == EXIT_REFUSED,
+              "the preview refuses the same procedure  <-- pinned defect")
+        code, out, err, ran = deploy([fixed], "--apply", check=False)
+        check(code == EXIT_OK and ran == 2 and "CHANGED" not in out,
+              "without --last-deployed the procedure is overwritten, as before")
+        code, out, err, ran = deploy([{key: old_p}], "--apply")
+        check(code == EXIT_OK and ran == 2 and "1 object(s) checked" in out,
+              "a server that still holds the last deployed text is deployed to")
+        check(deploy([{key: "CREATE   PROCEDURE dbo.p AS\nSELECT 2"}], "--apply")[0]
+              == EXIT_OK, "a server that already holds the new text is deployed to")
+        check(deploy([{}], "--apply")[0] == EXIT_OK,
+              "a procedure the server does not have is created")
+        code, out, err, ran = deploy([{key: old_p}, fixed], "--apply")
+        check(code == EXIT_REFUSED and ran == 0 and "CHANGED ON THE SERVER" in out,
+              "a change made between the preview and the run is REFUSED  <-- pinned defect")
+        code, out, err, ran = deploy([{key: None}], "--apply")
+        check(code == EXIT_REFUSED and "does not show its text" in out,
+              "a procedure whose text is hidden is REFUSED, not taken as unchanged"
+              "  <-- pinned defect")
+        code, out, err, ran = deploy([{key: "CREATE /* c */ PROCEDURE dbo.p AS SELECT 1"}])
+        check(code == EXIT_REFUSED and "is not the last deployed text" in out,
+              "a server text whose header cannot be read is REFUSED")
+        code, out, err, ran = deploy([fixed], old=put("none.sql", "SELECT 1\n"))
+        check(code == EXIT_REFUSED and "not in the last deployed script" in out,
+              "a procedure missing from the last deployed script is REFUSED"
+              "  <-- pinned defect")
+        for text, why in (
+                ("CREATE TRIGGER t ON DATABASE FOR DROP_TABLE AS SELECT 1", "looked up by name"),
+                ("ALTER TRIGGER t ON ALL SERVER FOR LOGON AS SELECT 1", "looked up by name"),
+                ("CREATE /* c */ VIEW v AS SELECT 1 a", "header cannot be read")):
+            bad = put("bad.sql", text + "\n")
+            code, out, err, ran = deploy([{}], path=bad)
+            check(code == EXIT_REFUSED and why in out and "batch 1 (lines 1-1)" in out,
+                  "a module that cannot be looked up is REFUSED: %s" % text[:24])
+            check(deploy([{}], old=bad)[0] == EXIT_USAGE,
+                  "and it is a usage error in the last deployed script")
+        check(deploy([{}], old=put("go.sql", "SELECT 1 GO\n"))[0] == EXIT_USAGE
+              and deploy([{}], old=os.path.join(tmp3, "absent.sql"))[0] == EXIT_USAGE,
+              "a last deployed script that cannot be split or read exits 64")
+        code, out, err = run([new_path, "--split-only", "--last-deployed", ""])
+        check(code == EXIT_USAGE and "--last-deployed" in err,
+              "--split-only refuses --last-deployed, even an empty one")
+    finally:
+        shutil.rmtree(tmp3, ignore_errors=True)
+
+    same = module_of(old_p)
+    check(same[0] == key and all(module_of(t) == (key, same[1]) for t in (
+        "\n\nALTER PROC [dbo] . [p] AS\nSELECT 1", 'create or\nalter procedure "dbo"."p" AS  \nSELECT 1')),
+        "the verb, the name's quoting, line endings and line-end spaces do not count as a change")
+    check(module_of("CREATE PROC DBO.P AS\nSELECT 1")[1] == same[1],
+          "the letter case of the name does not count as a change")
+    check(module_of("CREATE PROCEDURE dbo.p AS\nselect 1")[1] != same[1]
+          and module_of("-- note\n" + old_p)[1] != same[1]
+          and module_of("CREATE VIEW dbo.p AS\nSELECT 1")[1] != same[1],
+          "a change of letter case, a comment or the kind of object is a change")
+    check(module_of("CREATE TABLE dbo.p (a int)") is None
+          and module_of("-- CREATE VIEW v AS SELECT 1\nSELECT 1") is None
+          and module_of("SELECT 'x'\nCREATE VIEW v AS SELECT 1") is None,
+          "a table, a commented view and a later statement are not modules")
+    check(module_of("/* a */ -- b\nCREATE VIEW [a]]b].\"c\"\"d\" AS SELECT 1 x")[0]
+          == '[a]]b].[c"d]', "escaped quotes in a name are read")
+    raises(lambda: module_of("\n" * 5000 + "CREATE /* c */ VIEW v AS SELECT 1 a"),
+           "thousands of blank lines before a refused header do not hang the tool")
+    check(module_of("CREATE FUNCTION f() RETURNS int AS BEGIN RETURN 1 END")[0] == "[f]"
+          and module_of("CREATE TRIGGER dbo.t ON dbo.x AFTER INSERT AS SELECT 1")[0]
+          == "[dbo].[t]", "a function and a table trigger are looked up")
 
     # ---- an error that is not a driver error
     log, conns = [], []
